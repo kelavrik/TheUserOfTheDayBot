@@ -40,3 +40,8 @@ services:
       DB_CONNECT_RETRY_DELAY_MS: ${DB_CONNECT_RETRY_DELAY_MS:-3000}
       OPENROUTER_API_KEY: ${OPENROUTER_API_KEY:-}
       OPENROUTER_MODEL: ${OPENROUTER_MODEL:-google/gemini-2.0-flash-001}
+      CEREMONY_DIR: /app/ceremony
+    volumes:
+      # Ролики церемонии года: ceremony/<год>/pidor_<id>.mp4 и hero_<id>.mp4 (делает tools/ceremony/render.mjs).
+      # Без них бот объявляет победителя текстом.
+      - ./ceremony:/app/ceremony:ro

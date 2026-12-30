@@ -2,3 +2,7 @@ connectionString.txt
 *.class
 .idea
 target/
+# ролики церемонии и список игроков — личное, в репозиторий не кладём
+ceremony/
+!tools/ceremony/
+players.json

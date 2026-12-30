@@ -24,6 +24,8 @@ import java.util.Map;
 import java.util.Timer;
 import java.util.TimerTask;
 import java.util.concurrent.ConcurrentHashMap;
+import java.util.Set;
+import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.ScheduledExecutorService;
 import java.util.concurrent.TimeUnit;
@@ -32,7 +34,18 @@ public class Bot extends TelegramLongPollingBot {
     private static final SecureRandom RANDOM = new SecureRandom();
     private static final ConcurrentHashMap<String, Object> CHAT_LOCKS = new ConcurrentHashMap<String, Object>();
     private final AppConfig config;
-    // Daemon scheduler — runs the year-end ceremony at midnight Jan 1 in BOT_TIMEZONE
+    private final Ceremony ceremony;
+    // Показы церемонии идут строго по одному и долго (минуты), поэтому в отдельном потоке.
+    private final ExecutorService stage = Executors.newSingleThreadExecutor(r -> {
+        Thread t = new Thread(r, "uotd-stage");
+        t.setDaemon(true);
+        return t;
+    });
+    // Титулы, уже поставленные в очередь на показ (чтобы полночь или рестарт не задвоили).
+    private final Set<String> queuedShows = ConcurrentHashMap.newKeySet();
+    // Чаты, где сейчас идёт церемония, и розыгрыши, которые попросили во время неё.
+    private final Map<String, Set<Games>> onStage = new ConcurrentHashMap<String, Set<Games>>();
+    // Daemon scheduler — смена года в полночь и полдень 1 января (BOT_TIMEZONE)
     // и daily-refresh для LLM-suspense. Daemon thread, чтоб не держал JVM сам.
     private final ScheduledExecutorService scheduler = Executors.newSingleThreadScheduledExecutor(r -> {
         Thread t = new Thread(r, "uotd-scheduler");
@@ -81,60 +94,12 @@ public class Bot extends TelegramLongPollingBot {
 
     };
 
-    // Анимация для годовой церемонии. [0] — заголовок объявления (со %d для года),
-    // [1..N-1] — suspense-сообщения, между ними MESSAGE_DELAY как у /run и /pidor.
-    private final String[] yearHeroMessages = {
-            "🏆🏆 КРАСАВЧИК %d ГОДА 🏆🏆 — ",
-            "ИТОГИ ПОДВЕДЕНЫ 🏁",
-            "365 дней удачи позади 📅",
-            "Складываем все победы за год 🧮",
-            "Сверяем лунные циклы 🌙",
-            "Корону уже несут 👑",
-            "ГРАНД-ПРИ НА ГОДОВОМ БАРАБАНЕ 🎯"
-    };
-
-    private final String[] yearLoserMessages = {
-            "🌈🌈 ПИДОР %d ГОДА 🌈🌈 — ",
-            "ИТОГОВАЯ СВОДКА ИНТЕРПОЛА 🚨",
-            "365 дней наблюдения завершены 👁",
-            "ФБР собрало все досье 🗂",
-            "Глобальный розыск окончен 🚓",
-            "Радужный флаг поднят 🏳",
-            "АБСОЛЮТНЫЙ ЧЕМПИОН ГОДА 🏆🌈"
-    };
-
-    // Suspense-разогрев перед поздравлением «С Новым Годом».
-    private final String[] yearGreetingLeadIn = {
-            "🎄 ВНИМАНИЕ В ЭТОМ ЧАТЕ 🎄",
-            "На календаре 1 января 📅",
-            "Часы пробили полночь 🕛",
-            "Старый год закрывает дверь 🚪",
-            "Архивы готовы к запечатыванию 📦",
-            "Барабанная дробь главного выпуска года 🥁🥁🥁"
-    };
-
-    // Suspense-переход между объявлением пидора и красавчика.
-    // Меняет тон с тёмной церемонии на торжественную.
-    private final String[] yearHeroLeadIn = {
-            "Так, с пидором разобрались 😅",
-            "А теперь — без шуток, гран-при года 🏅",
-            "Барабаны переключаются на праздничный лад 🥁🎺",
-            "Корона ждёт своего хозяина 👑",
-            "ТАДАМ! 🎉🎉🎉"
-    };
-
-    // Suspense-переход перед финальным «Стартует розыгрыш…».
-    private final String[] yearResetLeadIn = {
-            "Все имена занесены в анналы 📜",
-            "Счётчики готовы к обнулению ⚙",
-            "Переключаем календарь 🔁",
-            "Открываем новую страницу 📖"
-    };
-
     public Bot(AppConfig config) {
         this.config = config;
-        scheduleNextYearEnd();
-        recoverPendingHeroPhase();
+        this.ceremony = new Ceremony(this, config.getCeremonyDir());
+        closeFinishedYears();
+        schedulePendingShows();
+        scheduleYearTurn();
         refreshLlmSuspenseAsync();
         scheduleDailyLlmRefresh();
     }
@@ -210,258 +175,147 @@ public class Bot extends TelegramLongPollingBot {
         return result;
     }
 
-    /** Captured красавчика года, посчитанного на полночь, чтобы потом разыграть
-     *  его в hero-phase в 19:00. Дублируется в БД (`chats.pending_hero_*`) —
-     *  при рестарте бота между полуночью и 19:00 recoverPendingHeroPhase()
-     *  поднимет данные обратно и доиграет церемонию. */
-    private static final class YearEndCapture {
-        final String heroDisplayName;
-        final int heroCount;
-        final int finishedYear;
-        final boolean hadPidor;
-        YearEndCapture(String heroDisplayName, int heroCount, int finishedYear, boolean hadPidor) {
-            this.heroDisplayName = heroDisplayName;
-            this.heroCount = heroCount;
-            this.finishedYear = finishedYear;
-            this.hadPidor = hadPidor;
-        }
+    // ───────────── Церемония года ─────────────
+    // Титул известен сразу после розыгрыша 31 декабря: год по этой игре закрывается тут же, под локом чата
+    // (итог в year_titles, счётчики в ноль), и церемония стартует следом. Что 31-го не крутили, закрывает
+    // полночь, а показывает полдень 1 января. Розыгрыши после закрытия идут уже в новый год.
+
+    /** Закрыть год по игре, если пора. Вызывать под локом чата. */
+    private YearTitle closeYearIfDue(DBHandler db, String chatId, Games game, LocalDate today) {
+        int year = YearTitle.yearToClose(db.getLastRunDay(chatId, game), today);
+        if (year < 0) return null;
+        YearTitle title = YearTitle.of(chatId, game, year, db.getListOfPlayers(chatId));
+        return title != null && db.closeYear(title) ? title : null;
     }
 
-    /** Schedule the midnight Jan 1 phase. After it runs, the midnight phase
-     *  schedules the 19:00 hero phase, which in turn re-schedules next year. */
-    private void scheduleNextYearEnd() {
-        ZoneId zone = ZoneId.of(config.getBotTimezone());
-        ZonedDateTime now = ZonedDateTime.now(zone);
-        final int finishedYear = now.getYear();
-        ZonedDateTime target = LocalDate.of(finishedYear + 1, 1, 1).atStartOfDay(zone);
-        long delayMs = ChronoUnit.MILLIS.between(now, target);
-        if (delayMs <= 0) delayMs = 1000;
-        scheduler.schedule(() -> runMidnightPhase(finishedYear), delayMs, TimeUnit.MILLISECONDS);
-        System.out.println("[year-end] midnight phase scheduled for " + target + " (in " + (delayMs / 1000) + "s, finishedYear=" + finishedYear + ")");
-    }
-
-    /** Recovery после рестарта между полуночью и 19:00 1 января.
-     *  Читает chats.pending_hero_*. Если данные актуальны (today == Jan 1
-     *  следующего года после finishedYear) — поднимает hero-phase.
-     *  Если протухли (бот пробудился через сутки+) — стирает их. */
-    private void recoverPendingHeroPhase() {
-        DBHandler dbHandler = new DBHandler(config);
+    private void closeFinishedYears() {
+        LocalDate today = now().toLocalDate();
+        DBHandler db = new DBHandler(config);
         try {
-            List<Object[]> rows = dbHandler.getAllPendingHeroes();
-            if (rows.isEmpty()) return;
-
-            Map<String, YearEndCapture> queue = new java.util.LinkedHashMap<String, YearEndCapture>();
-            int firstYear = -1;
-            for (Object[] r : rows) {
-                String chatId = (String) r[0];
-                String name = (String) r[1];
-                int count = (Integer) r[2];
-                int year = (Integer) r[3];
-                boolean hadPidor = (Boolean) r[4];
-                if (firstYear == -1) firstYear = year;
-                queue.put(chatId, new YearEndCapture(name, count, year, hadPidor));
-            }
-
-            // Проверяем, актуальны ли данные. Все pending должны быть из одной
-            // полуночи (одного finishedYear). Считаем по первому.
-            ZoneId zone = ZoneId.of(config.getBotTimezone());
-            ZonedDateTime now = ZonedDateTime.now(zone);
-            LocalDate expectedDay = LocalDate.of(firstYear + 1, 1, 1);
-            if (!now.toLocalDate().equals(expectedDay)) {
-                System.out.println("[year-end] discarding stale pending hero data for finishedYear=" + firstYear + " (today=" + now.toLocalDate() + ", expected=" + expectedDay + ", " + queue.size() + " chats)");
-                for (String chatId : queue.keySet()) {
-                    dbHandler.clearPendingHero(chatId);
-                }
-                return;
-            }
-
-            System.out.println("[year-end] recovered pending hero data for finishedYear=" + firstYear + " (" + queue.size() + " chats), scheduling hero phase");
-            scheduleHeroPhase(queue);
-        } finally {
-            dbHandler.closeConnection();
-        }
-    }
-
-    /** Полночь 1 января: поздравление + объявление пидора года.
-     *  Захватывает красавчика для последующей фазы и планирует её на 19:00 того же дня. */
-    private void runMidnightPhase(int finishedYear) {
-        System.out.println("[year-end] running midnight phase for finishedYear=" + finishedYear);
-        Map<String, YearEndCapture> heroQueue = new java.util.LinkedHashMap<String, YearEndCapture>();
-        DBHandler dbHandler = new DBHandler(config);
-        try {
-            List<String> chatIds = dbHandler.getAllChatIds();
-            for (String chatId : chatIds) {
-                Object lock = CHAT_LOCKS.computeIfAbsent(chatId, k -> new Object());
-                synchronized (lock) {
-                    try {
-                        YearEndCapture capture = announceMidnightPhase(chatId, finishedYear, dbHandler);
-                        if (capture != null) {
-                            heroQueue.put(chatId, capture);
-                        }
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    } catch (Throwable t) {
-                        t.printStackTrace();
+            for (String chatId : db.getAllChatIds()) {
+                synchronized (CHAT_LOCKS.computeIfAbsent(chatId, k -> new Object())) {
+                    for (Games game : Games.values()) {
+                        YearTitle t = closeYearIfDue(db, chatId, game, today);
+                        if (t != null) System.out.println("[year] closed " + t.year + " for " + game);
                     }
                 }
             }
         } finally {
-            dbHandler.closeConnection();
+            db.closeConnection();
         }
-        System.out.println("[year-end] midnight phase done; " + heroQueue.size() + " chats queued for hero phase");
-        scheduleHeroPhase(heroQueue);
     }
 
-    /** Полночь 1 января для одного чата: greeting lead-in → С Новым Годом
-     *  → пидор года. Возвращает capture с данными красавчика, который
-     *  будет разыгран в 19:00 — или null, если красавчика не нашлось. */
-    private YearEndCapture announceMidnightPhase(String chatId, int finishedYear, DBHandler dbHandler) throws InterruptedException {
-        List<UserForBD> users = dbHandler.getListOfPlayers(chatId);
-        if (users.isEmpty()) return null;
-
-        UserForBD heroOfYear = null;
-        UserForBD pidorOfYear = null;
-        int heroCount = 0;
-        int pidorCount = 0;
-        for (UserForBD u : users) {
-            if (u.getUserDayCounter() > heroCount) {
-                heroCount = u.getUserDayCounter();
-                heroOfYear = u;
-            }
-            if (u.getLoserDayCounter() > pidorCount) {
-                pidorCount = u.getLoserDayCounter();
-                pidorOfYear = u;
-            }
+    /** Все необъявленные титулы: прошлогодние — в 12:00 1 января, прерванные рестартом или опоздавшие — сразу. */
+    private void schedulePendingShows() {
+        DBHandler db = new DBHandler(config);
+        List<YearTitle> pending;
+        try {
+            pending = db.getPendingTitles();
+        } finally {
+            db.closeConnection();
         }
-        // Никто не играл — церемонию для этого чата пропускаем целиком.
-        if (heroOfYear == null && pidorOfYear == null) return null;
-
-        int messageDelayMs = 1500;
-
-        // 1a. Suspense-разогрев перед поздравлением
-        playSuspense(chatId, yearGreetingLeadIn, messageDelayMs);
-        // 1b. Финальное поздравление
-        sendMsg(chatId,
-                "🎄🎁🎉 С НОВЫМ ГОДОМ! 🎉🎁🎄\n" +
-                "✨🌟💫🎆🎇💫🌟✨\n\n" +
-                "Подводим итоги " + finishedYear + " года 🥁🥁🥁");
-        Thread.sleep(2500);
-
-        // 2. Анимация «Пидор года»
-        if (pidorOfYear != null) {
-            revealAnimated(chatId, yearLoserMessages, finishedYear, pidorOfYear.getNotificationName(), pidorCount, messageDelayMs);
+        ZonedDateTime now = now();
+        for (YearTitle t : pending) {
+            ZonedDateTime noon = LocalDate.of(t.year + 1, 1, 1).atTime(12, 0).atZone(zone());
+            boolean nextDay = now.getYear() > t.year;
+            long delayMs = nextDay ? Math.max(Ceremony.scaled(5000), ChronoUnit.MILLIS.between(now, noon)) : Ceremony.scaled(5000);
+            queueShow(t, nextDay, delayMs);
         }
-
-        // Красавчика разыграем в hero-phase в 19:00 этого же дня.
-        // Capture сразу персистится в chats.pending_hero_* — это спасает церемонию
-        // при рестарте бота между 00:00 и 19:00 (recovery поднимет на старте).
-        if (heroOfYear == null) return null;
-        boolean hadPidor = pidorOfYear != null;
-        String heroDisplayName = heroOfYear.getNotificationName();
-        dbHandler.setPendingHero(chatId, heroDisplayName, heroCount, finishedYear, hadPidor);
-        return new YearEndCapture(heroDisplayName, heroCount, finishedYear, hadPidor);
     }
 
-    /** Запланировать hero-phase на ближайшие 19:00 (в BOT_TIMEZONE).
-     *  Очередь чатов уже захвачена. После hero-phase планируется
-     *  следующая полночь Jan 1. */
-    private void scheduleHeroPhase(Map<String, YearEndCapture> heroQueue) {
-        ZoneId zone = ZoneId.of(config.getBotTimezone());
-        ZonedDateTime now = ZonedDateTime.now(zone);
-        ZonedDateTime target = now.toLocalDate().atTime(19, 0).atZone(zone);
-        long delayMs = ChronoUnit.MILLIS.between(now, target);
-        if (delayMs <= 0) delayMs = 1000; // если midnight ушёл с задержкой и мы уже после 19:00
+    private void queueShow(YearTitle t, boolean nextDay, long delayMs) {
+        if (!queuedShows.add(t.chatId + "|" + t.game + "|" + t.year)) return;
+        System.out.println("[year] show of " + t.game + " " + t.year + " in " + delayMs / 1000 + "s");
+        scheduler.schedule(() -> stage.execute(() -> runShow(t, nextDay)), delayMs, TimeUnit.MILLISECONDS);
+    }
+
+    private void runShow(YearTitle t, boolean nextDay) {
+        onStage.putIfAbsent(t.chatId, ConcurrentHashMap.newKeySet());
+        boolean morePending = false;
+        try {
+            ceremony.show(t, nextDay);
+            DBHandler db = new DBHandler(config);
+            int titles;
+            try {
+                db.markAnnounced(t);
+                titles = db.countTitles(t.chatId, t.year);
+                for (YearTitle p : db.getPendingTitles()) morePending |= p.chatId.equals(t.chatId) && p.year == t.year;
+            } finally {
+                db.closeConnection();
+            }
+            Ceremony.pause(6000);
+            boolean pidor = t.game == Games.loser_of_the_day;
+            boolean otherAsked = !onStage.get(t.chatId).isEmpty();
+            if (morePending) {
+                ceremony.say(t.chatId, "Не расходимся. Остался второй конверт ✉️");
+                Ceremony.pause(40_000);
+            } else if (titles < 2 && now().toLocalDate().getYear() == t.year && !otherAsked) {
+                ceremony.say(t.chatId, (pidor ? "👑 А вот красавчик " : "🌈 А вот пидор ") + t.year + " года ещё не выбран. Жмите "
+                        + (pidor ? "/run" : "/pidor") + " сегодня, и узнаем сразу. Не крутанёте — объявлю завтра в 12:00 ⏰");
+            } else if (!otherAsked) {
+                ceremony.say(t.chatId, "🎊 <b>Стартует розыгрыш " + (t.year + 1) + "!</b> 🎊\nСчётчики обнулены, шансы снова равны. Всем удачи 🍾");
+            }
+        } catch (InterruptedException e) {
+            Thread.currentThread().interrupt();
+        } catch (Throwable e) {
+            e.printStackTrace();
+        } finally {
+            // Следом идёт второй конверт — отложенные розыгрыши подождут и его.
+            Set<Games> asked = morePending ? null : onStage.remove(t.chatId);
+            if (asked != null) for (Games g : asked) runGame(t.chatId, g);
+        }
+    }
+
+    /** Полночь 1 января: закрыть то, что 31-го не крутили, поздравить чаты и назначить полдень. */
+    private void scheduleYearTurn() {
+        ZonedDateTime now = now();
+        final int year = now.getYear();
+        ZonedDateTime target = LocalDate.of(year + 1, 1, 1).atStartOfDay(zone());
+        long delayMs = ChronoUnit.MILLIS.between(now, target) + 500;
         scheduler.schedule(() -> {
             try {
-                runHeroPhase(heroQueue);
-            } catch (Throwable t) {
-                t.printStackTrace();
+                if (now().getYear() == year) return; // сработал раньше полуночи — finally переназначит
+                closeFinishedYears();
+                stage.execute(() -> greetNewYear(year));
+                schedulePendingShows();
+            } catch (Throwable e) {
+                e.printStackTrace();
             } finally {
-                scheduleNextYearEnd();
+                scheduleYearTurn();
             }
         }, delayMs, TimeUnit.MILLISECONDS);
-        System.out.println("[year-end] hero phase scheduled for " + target + " (in " + (delayMs / 1000) + "s, " + heroQueue.size() + " chats)");
+        System.out.println("[year] year turn scheduled for " + target + " (in " + delayMs / 1000 + "s)");
     }
 
-    /** 19:00 1 января: lead-in → красавчик года → reset lead-in → финал.
-     *  Сброс счётчиков делается в самом конце под локом чата. */
-    private void runHeroPhase(Map<String, YearEndCapture> heroQueue) {
-        System.out.println("[year-end] running hero phase for " + heroQueue.size() + " chats");
-        DBHandler dbHandler = new DBHandler(config);
+    private void greetNewYear(int finishedYear) {
+        DBHandler db = new DBHandler(config);
         try {
-            for (Map.Entry<String, YearEndCapture> e : heroQueue.entrySet()) {
-                String chatId = e.getKey();
-                YearEndCapture cap = e.getValue();
-                Object lock = CHAT_LOCKS.computeIfAbsent(chatId, k -> new Object());
-                synchronized (lock) {
-                    try {
-                        announceHeroPhase(chatId, cap);
-                        dbHandler.resetChatStats(chatId);
-                    } catch (InterruptedException ie) {
-                        Thread.currentThread().interrupt();
-                        return;
-                    } catch (Throwable t) {
-                        t.printStackTrace();
-                    }
+            List<YearTitle> pending = db.getPendingTitles();
+            for (String chatId : db.getAllChatIds()) {
+                if (db.countTitles(chatId, finishedYear) == 0) continue;
+                boolean pidor = false, hero = false;
+                for (YearTitle t : pending) {
+                    if (!t.chatId.equals(chatId) || t.year != finishedYear) continue;
+                    if (t.game == Games.loser_of_the_day) pidor = true; else hero = true;
                 }
+                String who = pidor && hero ? "пидора и красавчика" : pidor ? "пидора" : "красавчика";
+                ceremony.say(chatId, "🎆🎇✨🎆🎇✨🎆🎇✨\n\n<b>С НОВЫМ " + (finishedYear + 1) + " ГОДОМ!</b> 🎄🥂\n\n🎆🎇✨🎆🎇✨🎆🎇✨"
+                        + (pidor || hero ? "\n\nСегодня в 12:00 объявляю " + who + " " + finishedYear + " года. Не проспите 😏" : ""));
             }
         } finally {
-            dbHandler.closeConnection();
-        }
-        System.out.println("[year-end] hero phase done");
-    }
-
-    /** Hero-phase для одного чата: переход → красавчик → reset lead-in → финал.
-     *  Сам reset вызывается из runHeroPhase после возврата из этого метода. */
-    private void announceHeroPhase(String chatId, YearEndCapture cap) throws InterruptedException {
-        int messageDelayMs = 1500;
-
-        // Переход «с пидором разобрались» — только если в полночь был пидор.
-        if (cap.hadPidor) {
-            playSuspense(chatId, yearHeroLeadIn, messageDelayMs);
-        }
-
-        // Красавчик года — берём имя из capture, чтобы переживать рестарты
-        // и не зависеть от того, что игрок остался в users/chat_user.
-        revealAnimated(chatId, yearHeroMessages, cap.finishedYear, cap.heroDisplayName, cap.heroCount, messageDelayMs);
-        Thread.sleep(1500);
-
-        // Lead-in перед обнулением и финал
-        playSuspense(chatId, yearResetLeadIn, messageDelayMs);
-        sendMsg(chatId,
-                "🎊 Стартует розыгрыш " + (cap.finishedYear + 1) + "! 🎊\n" +
-                "Статистика обнулена, всем удачи в Новом Году! 🍾🥂🎈");
-    }
-
-    /**
-     * Шлёт каждую строку из {@code lines} в чат с задержкой
-     * {@code delayMs} между ними. Используется для suspense-цепочек,
-     * у которых нет реверса в конце (в отличие от revealAnimated).
-     */
-    private void playSuspense(String chatId, String[] lines, int delayMs) throws InterruptedException {
-        for (String line : lines) {
-            sendMsg(chatId, line);
-            Thread.sleep(delayMs);
+            db.closeConnection();
         }
     }
 
-    /**
-     * Шлёт suspense-сообщения [1..N-1] с задержкой messageDelayMs между ними,
-     * затем финальный реверс: header (с подставленным годом) + winnerDisplayName + «!».
-     * Аналогично runGame, но синхронно — лок держится.
-     *
-     * Имя приходит готовой строкой (не UserForBD), чтобы можно было разыгрывать
-     * победителей по persisted-снимку из БД, не делая лишних JOIN'ов.
-     */
-    private void revealAnimated(String chatId, String[] messages, int finishedYear,
-                                String winnerDisplayName, int count, int messageDelayMs) throws InterruptedException {
-        for (int i = 1; i < messages.length; i++) {
-            sendMsg(chatId, messages[i]);
-            Thread.sleep(messageDelayMs);
-        }
-        String header = String.format(messages[0], finishedYear);
-        sendMsg(chatId, header + winnerDisplayName + "!");
+    private ZoneId zone() {
+        return ZoneId.of(config.getBotTimezone());
+    }
+
+    /** Сдвиг часов, секунды. Меняет только сценарный тест. */
+    static volatile long clockShiftSeconds = 0;
+
+    private ZonedDateTime now() {
+        return ZonedDateTime.now(zone()).plusSeconds(clockShiftSeconds);
     }
 
     public void configureCommands() throws TelegramApiException {
@@ -527,7 +381,7 @@ public class Bot extends TelegramLongPollingBot {
     }
 
 
-    private void runGame(String chatId,Games game){
+    void runGame(String chatId,Games game){
         // Per-chat lock: guarantees only one /run or /pidor for a given chat is in flight at a time.
         // Without this, two simultaneous commands could both pass the "is the same day" check,
         // pick different winners, double-increment counters, and emit two announcements.
@@ -535,22 +389,31 @@ public class Bot extends TelegramLongPollingBot {
         synchronized (lock) {
             DBHandler dbHandler = new DBHandler(config);
             try {
+                final LocalDate todayDate = now().toLocalDate();
+                final long today = todayDate.toEpochDay();
+                // Первый розыгрыш нового года мог опередить полночный запуск: старый год закрываем до него.
+                closeYearIfDue(dbHandler, chatId, game, todayDate);
                 List<UserForBD> usersInGame = dbHandler.getListOfPlayers(chatId);
                 String[] messages;
                 if (usersInGame.size() == 0) {
                     sendMsg(chatId,"Нет игроков");
                     return;
                 }
+                Set<Games> asked = onStage.get(chatId);
+                if (asked != null && dbHandler.getLastRunDay(chatId, game) != today) {
+                    if (asked.add(game)) sendMsg(chatId, "🤫 Тихо, идёт церемония! Барабан крутану сразу после неё");
+                    return;
+                }
                 switch (game){
                     case user_of_the_day:
-                        if (dbHandler.isTheSameDayRunning(chatId,getToday(), DBColumns.user_of_the_day_run_day)) {
+                        if (dbHandler.isTheSameDayRunning(chatId,today, DBColumns.user_of_the_day_run_day)) {
                             sendMsg(chatId,messagesForUserOfTheDay[0] + dbHandler.getWinnerOfTheGame(chatId,Games.user_of_the_day));
                             return;
                         }
                         messages = effectiveMessages(messagesForUserOfTheDay, llmUserSuspense);
                         break;
                     case loser_of_the_day:
-                        if (dbHandler.isTheSameDayRunning(chatId,getToday(), DBColumns.loser_of_the_day_run_day)) {
+                        if (dbHandler.isTheSameDayRunning(chatId,today, DBColumns.loser_of_the_day_run_day)) {
                             sendMsg(chatId, messagesForLoserOfTheDay[0] + dbHandler.getWinnerOfTheGame(chatId,Games.loser_of_the_day));
                             return;
                         }
@@ -568,7 +431,13 @@ public class Bot extends TelegramLongPollingBot {
                 UserForBD winner = usersInGame.get(i);
                 timer.schedule(new TimerSendingTask(chatId, messages[0] + winner.getNotificationName()),
                         MESSAGE_DELAY*messages.length);
-                dbHandler.setWinnerAndDayRunning(chatId,winner,getToday(),game);
+                dbHandler.setWinnerAndDayRunning(chatId,winner,today,game);
+
+                YearTitle title = closeYearIfDue(dbHandler, chatId, game, todayDate);
+                if (title != null) { // это был розыгрыш 31 декабря
+                    onStage.putIfAbsent(chatId, ConcurrentHashMap.newKeySet());
+                    queueShow(title, false, Ceremony.scaled(MESSAGE_DELAY * messages.length + 7000L));
+                }
             } finally {
                 dbHandler.closeConnection();
             }
@@ -665,11 +534,5 @@ public class Bot extends TelegramLongPollingBot {
     @Override
     public String getBotToken() {
         return config.getBotToken();
-    }
-
-    private long getToday(){
-        // Use epoch-day (days since 1970-01-01) instead of dayOfYear (1..366):
-        // strictly monotonic, no collision when the year rolls over.
-        return LocalDate.now(ZoneId.of(config.getBotTimezone())).toEpochDay();
     }
 }

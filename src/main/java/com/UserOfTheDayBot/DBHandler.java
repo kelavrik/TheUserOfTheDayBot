@@ -92,14 +92,26 @@ public class DBHandler {
                             // The previous INT held dayOfYear, which collides across years.
                             "user_of_the_day_run_day BIGINT NOT NULL DEFAULT 0," +
                             "loser_of_the_day_run_day BIGINT NOT NULL DEFAULT 0," +
-                            // Pending hero captured at midnight Jan 1, разыгрывается в 19:00
-                            // того же дня. Если процесс перезапустился между 00:00 и 19:00 —
-                            // recovery читает эти поля и доигрывает церемонию.
+                            // pending_hero_* остались от двухфазной церемонии v1.3 и не используются.
                             "pending_hero_display_name VARCHAR(255) NULL," +
                             "pending_hero_count INT NULL," +
                             "pending_hero_year INT NULL," +
                             "pending_hero_had_pidor TINYINT(1) NULL" +
                             ")"
+            );
+            // Итоги года. Строка появляется в момент закрытия года (вместе с обнулением счётчиков),
+            // announced = 0, пока церемония не доиграна: по таким строкам она переживает рестарт.
+            statement.executeUpdate(
+                    "CREATE TABLE IF NOT EXISTS year_titles (" +
+                            "chat_id BIGINT NOT NULL," +
+                            "game VARCHAR(32) NOT NULL," +
+                            "year INT NOT NULL," +
+                            "win_count INT NOT NULL," +
+                            "winner_ids VARCHAR(1024) NOT NULL," +
+                            "winner_names TEXT NOT NULL," +
+                            "announced TINYINT(1) NOT NULL DEFAULT 0," +
+                            "PRIMARY KEY (chat_id, game, year)" +
+                            ") DEFAULT CHARSET=utf8mb4"
             );
             statement.executeUpdate(
                     "CREATE TABLE IF NOT EXISTS chat_user (" +
@@ -253,61 +265,68 @@ public class DBHandler {
         return ids;
     }
 
-    /** Сбросить годовые счётчики, кэш сегодняшнего победителя и pending hero
-     *  для одного чата. Вызывается в конце hero-phase в 19:00 1 января. */
-    public void resetChatStats(String chatId) {
-        try (PreparedStatement resetCounters = connection.prepareStatement(
-                "UPDATE chat_user SET user_day_counter = 0, loser_counter = 0 WHERE chat_id = ?");
-             PreparedStatement resetChat = connection.prepareStatement(
-                "UPDATE chats SET user_of_the_day = NULL, loser_of_the_day = NULL, " +
-                "user_of_the_day_run_day = 0, loser_of_the_day_run_day = 0, " +
-                "pending_hero_display_name = NULL, pending_hero_count = NULL, " +
-                "pending_hero_year = NULL, pending_hero_had_pidor = NULL " +
-                "WHERE chat_id = ?")) {
-            resetCounters.setString(1, chatId);
-            resetCounters.executeUpdate();
-            resetChat.setString(1, chatId);
-            resetChat.executeUpdate();
+    /** Последний день (epoch-day), когда крутили эту игру; 0 — ни разу. */
+    public long getLastRunDay(String chatId, Games game) {
+        try (PreparedStatement st = connection.prepareStatement("SELECT " + game + "_run_day FROM chats WHERE chat_id = ?")) {
+            st.setString(1, chatId);
+            ResultSet rs = st.executeQuery();
+            if (rs.next()) return rs.getLong(1);
         } catch (SQLException e) {
             e.printStackTrace();
         }
+        return 0;
     }
 
-    /** Сохранить captured красавчика года, чтобы пережить рестарт бота между
-     *  полуночью и 19:00 1 января. Перезаписывает существующие pending-данные. */
-    public void setPendingHero(String chatId, String displayName, int count, int finishedYear, boolean hadPidor) {
-        try (PreparedStatement stmt = connection.prepareStatement(
-                "UPDATE chats SET pending_hero_display_name = ?, pending_hero_count = ?, " +
-                "pending_hero_year = ?, pending_hero_had_pidor = ? WHERE chat_id = ?")) {
-            stmt.setString(1, displayName);
-            stmt.setInt(2, count);
-            stmt.setInt(3, finishedYear);
-            stmt.setInt(4, hadPidor ? 1 : 0);
-            stmt.setString(5, chatId);
-            stmt.executeUpdate();
+    /** Закрыть год: записать итог и обнулить счётчики этой игры одной транзакцией.
+     *  false — год уже закрыт (или ошибка), счётчики не тронуты. */
+    public boolean closeYear(YearTitle t) {
+        String counter = t.game == Games.user_of_the_day ? "user_day_counter" : "loser_counter";
+        try {
+            connection.setAutoCommit(false);
+            try (PreparedStatement ins = connection.prepareStatement(
+                    "INSERT IGNORE INTO year_titles (chat_id, game, year, win_count, winner_ids, winner_names) VALUES (?, ?, ?, ?, ?, ?)");
+                 PreparedStatement reset = connection.prepareStatement(
+                    "UPDATE chat_user SET " + counter + " = 0 WHERE chat_id = ?")) {
+                StringBuilder ids = new StringBuilder();
+                for (Long id : t.winnerIds) ids.append(ids.length() == 0 ? "" : ",").append(id);
+                ins.setString(1, t.chatId);
+                ins.setString(2, t.game.name());
+                ins.setInt(3, t.year);
+                ins.setInt(4, t.count);
+                ins.setString(5, ids.toString());
+                ins.setString(6, String.join("\n", t.winnerNames));
+                if (ins.executeUpdate() == 0) {
+                    connection.rollback();
+                    return false;
+                }
+                reset.setString(1, t.chatId);
+                reset.executeUpdate();
+                connection.commit();
+                return true;
+            } catch (SQLException e) {
+                connection.rollback();
+                throw e;
+            } finally {
+                connection.setAutoCommit(true);
+            }
         } catch (SQLException e) {
             e.printStackTrace();
+            return false;
         }
     }
 
-    /** Pending hero для каждого чата, у которого есть незавершённая церемония.
-     *  Ключ — chat_id, значение — массив [displayName, count, year, hadPidor]
-     *  как Object[] (Java 8 без records). Вызывается на старте бота. */
-    public List<Object[]> getAllPendingHeroes() {
-        List<Object[]> rows = new ArrayList<Object[]>();
-        try (PreparedStatement statement = connection.prepareStatement(
-                "SELECT chat_id, pending_hero_display_name, pending_hero_count, " +
-                "pending_hero_year, pending_hero_had_pidor " +
-                "FROM chats WHERE pending_hero_year IS NOT NULL");
-             ResultSet rs = statement.executeQuery()) {
+    /** Закрытые, но ещё не объявленные титулы: сначала пидор, потом красавчик. */
+    public List<YearTitle> getPendingTitles() {
+        List<YearTitle> rows = new ArrayList<YearTitle>();
+        try (PreparedStatement st = connection.prepareStatement(
+                "SELECT chat_id, game, year, win_count, winner_ids, winner_names FROM year_titles " +
+                        "WHERE announced = 0 ORDER BY year, chat_id, game");
+             ResultSet rs = st.executeQuery()) {
             while (rs.next()) {
-                rows.add(new Object[] {
-                        String.valueOf(rs.getLong(1)),
-                        rs.getString(2),
-                        rs.getInt(3),
-                        rs.getInt(4),
-                        rs.getInt(5) != 0
-                });
+                List<Long> ids = new ArrayList<Long>();
+                for (String id : rs.getString(5).split(",")) ids.add(Long.parseLong(id));
+                rows.add(new YearTitle(String.valueOf(rs.getLong(1)), Games.valueOf(rs.getString(2)), rs.getInt(3),
+                        rs.getInt(4), ids, java.util.Arrays.asList(rs.getString(6).split("\n"))));
             }
         } catch (SQLException e) {
             e.printStackTrace();
@@ -315,17 +334,30 @@ public class DBHandler {
         return rows;
     }
 
-    /** Стереть pending hero без полного reset — нужен только в случае,
-     *  если данные «протухли» (бот пробудился через сутки после момента). */
-    public void clearPendingHero(String chatId) {
-        try (PreparedStatement stmt = connection.prepareStatement(
-                "UPDATE chats SET pending_hero_display_name = NULL, pending_hero_count = NULL, " +
-                "pending_hero_year = NULL, pending_hero_had_pidor = NULL WHERE chat_id = ?")) {
-            stmt.setString(1, chatId);
-            stmt.executeUpdate();
+    public void markAnnounced(YearTitle t) {
+        try (PreparedStatement st = connection.prepareStatement(
+                "UPDATE year_titles SET announced = 1 WHERE chat_id = ? AND game = ? AND year = ?")) {
+            st.setString(1, t.chatId);
+            st.setString(2, t.game.name());
+            st.setInt(3, t.year);
+            st.executeUpdate();
         } catch (SQLException e) {
             e.printStackTrace();
         }
+    }
+
+    /** Сколько титулов этого года уже закрыто в чате (0..2). */
+    public int countTitles(String chatId, int year) {
+        try (PreparedStatement st = connection.prepareStatement(
+                "SELECT COUNT(*) FROM year_titles WHERE chat_id = ? AND year = ?")) {
+            st.setString(1, chatId);
+            st.setInt(2, year);
+            ResultSet rs = st.executeQuery();
+            if (rs.next()) return rs.getInt(1);
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+        return 0;
     }
 
     private void ensureUserExists(User user) throws SQLException {

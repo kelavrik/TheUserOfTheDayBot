@@ -137,4 +137,9 @@ public class AppConfig {
             return defaultValue;
         }
     }
+
+    /** Папка с роликами церемонии года; может отсутствовать — тогда финал текстовый. */
+    public String getCeremonyDir() {
+        return readEnvOrDefault("CEREMONY_DIR", "/app/ceremony");
+    }
 }
