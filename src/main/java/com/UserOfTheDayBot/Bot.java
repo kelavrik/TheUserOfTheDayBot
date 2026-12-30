@@ -184,8 +184,9 @@ public class Bot extends TelegramLongPollingBot {
     private YearTitle closeYearIfDue(DBHandler db, String chatId, Games game, LocalDate today) {
         int year = YearTitle.yearToClose(db.getLastRunDay(chatId, game), today);
         if (year < 0) return null;
-        YearTitle title = YearTitle.of(chatId, game, year, db.getListOfPlayers(chatId));
-        return title != null && db.closeYear(title) ? title : null;
+        List<UserForBD> players = db.getListOfPlayers(chatId);
+        YearTitle title = YearTitle.of(chatId, game, year, players);
+        return title != null && db.closeYear(title, statsText(players, game)) ? title : null;
     }
 
     private void closeFinishedYears() {
@@ -252,6 +253,8 @@ public class Bot extends TelegramLongPollingBot {
             } else if (titles < 2 && now().toLocalDate().getYear() == t.year && !otherAsked) {
                 ceremony.say(t.chatId, (pidor ? "👑 А вот красавчик " : "🌈 А вот пидор ") + t.year + " года ещё не выбран. Жмите "
                         + (pidor ? "/run" : "/pidor") + " сегодня, и узнаем сразу. Не крутанёте — объявлю завтра в 12:00 ⏰");
+            } else if (!otherAsked && now().getYear() == t.year) {
+                ceremony.say(t.chatId, "🎊 <b>Розыгрыш " + t.year + " закрыт!</b> 🎊\nИтоги года до полуночи — в /pidorstats и /stats. С 1 января счётчики с нуля, шансы снова равны 🍾");
             } else if (!otherAsked) {
                 ceremony.say(t.chatId, "🎊 <b>Стартует розыгрыш " + (t.year + 1) + "!</b> 🎊\nСчётчики обнулены, шансы снова равны. Всем удачи 🍾");
             }
@@ -472,35 +475,30 @@ public class Bot extends TelegramLongPollingBot {
         }
     }
 
-    private void sendStatisticOfTheGame(String chatId,Games game) {
-        String message = null;
-        StringBuilder statisticUserOfTheDay = null;
+    void sendStatisticOfTheGame(String chatId, Games game) {
         DBHandler dbHandler = new DBHandler(config);
+        String text;
         try {
-            int i=1;
-            List<UserForBD> users = dbHandler.getListOfPlayers(chatId);
-            switch (game){
-                case user_of_the_day:
-                    message = "\uD83C\uDF89 Результаты Красавчик Дня\n";
-                    statisticUserOfTheDay = new StringBuilder(message);
-                    users.sort((left, right) -> Integer.compare(right.getUserDayCounter(), left.getUserDayCounter()));
-                    for (UserForBD user : users) {
-                        statisticUserOfTheDay.append(i++ + ")" + user.getNotificationName() +" - " +user.getUserDayCounter()  + " раз(а)\n");
-                    }
-                    break;
-                case loser_of_the_day:
-                    message = "Результаты игры \uD83C\uDF08Пидор Дня\n";
-                    statisticUserOfTheDay = new StringBuilder(message);
-                    users.sort((left, right) -> Integer.compare(right.getLoserDayCounter(), left.getLoserDayCounter()));
-                    for (UserForBD user : users) {
-                        statisticUserOfTheDay.append(i++ + ")" + user.getNotificationName() +" - " +user.getLoserDayCounter()  + " раз(а)\n");
-                    }
-                    break;
-            }
+            // 31 декабря год уже закрыт и счётчики в нуле, но до полуночи показываем итоги уходящего года.
+            text = dbHandler.getYearStats(chatId, game, now().getYear());
+            if (text == null) text = statsText(dbHandler.getListOfPlayers(chatId), game);
         } finally {
             dbHandler.closeConnection();
         }
-        sendMsg(chatId, statisticUserOfTheDay.toString());
+        sendMsg(chatId, text);
+    }
+
+    private static String statsText(List<UserForBD> players, Games game) {
+        List<UserForBD> users = new ArrayList<UserForBD>(players);
+        users.sort((left, right) -> Integer.compare(YearTitle.counter(right, game), YearTitle.counter(left, game)));
+        StringBuilder text = new StringBuilder(game == Games.user_of_the_day
+                ? "\uD83C\uDF89 Результаты Красавчик Дня\n" : "Результаты игры \uD83C\uDF08Пидор Дня\n");
+        int i = 1;
+        for (UserForBD user : users) {
+            text.append(i++).append(")").append(user.getNotificationName()).append(" - ")
+                    .append(YearTitle.counter(user, game)).append(" раз(а)\n");
+        }
+        return text.toString();
     }
 
     //method for sending messages in the chat

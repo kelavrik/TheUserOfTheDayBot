@@ -109,10 +109,16 @@ public class DBHandler {
                             "win_count INT NOT NULL," +
                             "winner_ids VARCHAR(1024) NOT NULL," +
                             "winner_names TEXT NOT NULL," +
+                            "stats TEXT NULL," +
                             "announced TINYINT(1) NOT NULL DEFAULT 0," +
                             "PRIMARY KEY (chat_id, game, year)" +
                             ") DEFAULT CHARSET=utf8mb4"
             );
+            // v1.5.0 создавала таблицу без stats.
+            try (ResultSet rs = statement.executeQuery("SHOW COLUMNS FROM year_titles LIKE 'stats'")) {
+                if (rs.next()) return;
+            }
+            statement.executeUpdate("ALTER TABLE year_titles ADD COLUMN stats TEXT NULL");
             statement.executeUpdate(
                     "CREATE TABLE IF NOT EXISTS chat_user (" +
                             "chat_id BIGINT NOT NULL," +
@@ -277,14 +283,14 @@ public class DBHandler {
         return 0;
     }
 
-    /** Закрыть год: записать итог и обнулить счётчики этой игры одной транзакцией.
+    /** Закрыть год: записать итог с полной таблицей (stats) и обнулить счётчики этой игры одной транзакцией.
      *  false — год уже закрыт (или ошибка), счётчики не тронуты. */
-    public boolean closeYear(YearTitle t) {
+    public boolean closeYear(YearTitle t, String stats) {
         String counter = t.game == Games.user_of_the_day ? "user_day_counter" : "loser_counter";
         try {
             connection.setAutoCommit(false);
             try (PreparedStatement ins = connection.prepareStatement(
-                    "INSERT IGNORE INTO year_titles (chat_id, game, year, win_count, winner_ids, winner_names) VALUES (?, ?, ?, ?, ?, ?)");
+                    "INSERT IGNORE INTO year_titles (chat_id, game, year, win_count, winner_ids, winner_names, stats) VALUES (?, ?, ?, ?, ?, ?, ?)");
                  PreparedStatement reset = connection.prepareStatement(
                     "UPDATE chat_user SET " + counter + " = 0 WHERE chat_id = ?")) {
                 StringBuilder ids = new StringBuilder();
@@ -295,6 +301,7 @@ public class DBHandler {
                 ins.setInt(4, t.count);
                 ins.setString(5, ids.toString());
                 ins.setString(6, String.join("\n", t.winnerNames));
+                ins.setString(7, stats);
                 if (ins.executeUpdate() == 0) {
                     connection.rollback();
                     return false;
@@ -332,6 +339,21 @@ public class DBHandler {
             e.printStackTrace();
         }
         return rows;
+    }
+
+    /** Таблица закрытого года или null, если год по этой игре не закрыт. */
+    public String getYearStats(String chatId, Games game, int year) {
+        try (PreparedStatement st = connection.prepareStatement(
+                "SELECT stats FROM year_titles WHERE chat_id = ? AND game = ? AND year = ?")) {
+            st.setString(1, chatId);
+            st.setString(2, game.name());
+            st.setInt(3, year);
+            ResultSet rs = st.executeQuery();
+            if (rs.next()) return rs.getString(1);
+        } catch (SQLException e) {
+            e.printStackTrace();
+        }
+        return null;
     }
 
     public void markAnnounced(YearTitle t) {

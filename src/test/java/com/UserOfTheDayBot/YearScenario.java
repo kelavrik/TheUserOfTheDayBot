@@ -56,6 +56,12 @@ public class YearScenario {
                 "INSERT INTO chat_user VALUES (-777," + (i + 1) + "," + u[i] + "," + l[i] + ")");
     }
     static String counters() throws SQLException { return one("SELECT CONCAT(SUM(loser_counter),'/',SUM(user_day_counter)) FROM chat_user"); }
+    /** Сумма счётчиков в ответе на /stats или /pidorstats. */
+    static int stats(FakeBot b, Games g) {
+        b.sendStatisticOfTheGame(CHAT, g); int sum = 0;
+        java.util.regex.Matcher m = java.util.regex.Pattern.compile("- (\\d+) раз").matcher(log.get(log.size() - 1));
+        while (m.find()) sum += Integer.parseInt(m.group(1)); return sum;
+    }
     static int at(String part) { synchronized (log) { for (int i = 0; i < log.size(); i++) if (log.get(i).contains(part)) return i; } return -1; }
     static boolean wait(String part, int sec) throws InterruptedException { for (int i = 0; i < sec * 10; i++) { if (at(part) >= 0) return true; Thread.sleep(100); } return false; }
     static void check(String what, boolean ok) { System.out.println((ok ? "  ok   " : "  FAIL ") + what); if (!ok) { failed++; synchronized (log) { for (String s : log) System.out.println("       | " + s.replace("\n", " ⏎ ")); } } }
@@ -65,6 +71,7 @@ public class YearScenario {
         if (!cfg.getDbUrl().endsWith("_test")) throw new IllegalStateException("только тестовая база");
         Ceremony.timeScale = 0.01;
         new DBHandler(cfg).closeConnection(); // создаёт схему
+        sql("ALTER TABLE year_titles DROP COLUMN stats"); new DBHandler(cfg).closeConnection(); // как после v1.5.0: колонка должна вернуться
         int[] l = {30, 20, 5}, u = {4, 15, 2};
 
         System.out.println("1. 30 декабря: деплой и обычный розыгрыш ничего не закрывают");
@@ -83,7 +90,10 @@ public class YearScenario {
         check("пидор года объявлен несмотря на 429", wait("ПИДОР 2026 ГОДА", 15));
         check("имя и счёт верные", at("P1 (@nick_1)</b>") >= 0);
         check("после церемонии сам прошёл /run и объявлен красавчик", wait("КРАСАВЧИК 2026 ГОДА", 40) && at("P2 (@nick_2)</b>") >= 0);
-        check("финал ровно после обоих", wait("Стартует розыгрыш 2027", 10) && at("Стартует розыгрыш 2027") > at("КРАСАВЧИК 2026 ГОДА"));
+        check("финал ровно после обоих", wait("Розыгрыш 2026 закрыт", 10) && at("Розыгрыш 2026 закрыт") > at("КРАСАВЧИК 2026 ГОДА"));
+        check("вечером 31-го статистика ещё за 2026", stats(b, Games.loser_of_the_day) == 56 && stats(b, Games.user_of_the_day) == 22);
+        clock("2027-01-01T00:00:05"); check("после полуночи статистика с нуля", stats(b, Games.loser_of_the_day) == 0 && stats(b, Games.user_of_the_day) == 0);
+        clock("2026-12-31T20:30:00");
         check("счётчики обнулены: " + counters(), counters().equals("0/0"));
         int before = log.size(); b.runGame(CHAT, Games.loser_of_the_day); Thread.sleep(500);
         check("повторный /pidor 31-го — только прежний ответ", log.size() == before + 1 && counters().equals("0/0"));
@@ -111,7 +121,7 @@ public class YearScenario {
 
         System.out.println("5. бот упал посреди церемонии 31-го");
         seed(new int[]{0, 0, 0}, u, "2026-12-31", "2026-12-27");
-        sql("INSERT INTO year_titles VALUES (-777,'loser_of_the_day',2026,31,'1','P1',0)"); clock("2026-12-31T21:00:00");
+        sql("INSERT INTO year_titles (chat_id, game, year, win_count, winner_ids, winner_names, announced) VALUES (-777,'loser_of_the_day',2026,31,'1','P1',0)"); clock("2026-12-31T21:00:00");
         b = new FakeBot(cfg);
         check("после рестарта церемония доиграна", wait("ПИДОР 2026 ГОДА", 15) && at("31 раз за год") >= 0);
         check("отмечена как объявленная", wait("Жмите /run", 10) && one("SELECT SUM(announced) FROM year_titles").equals("1"));
